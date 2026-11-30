@@ -632,6 +632,40 @@ async fn main() -> Result<()> {
                         .await
                         .with_context(|| format!("dial {} for {dst}", route.peer))?;
                     eprintln!("iroh-tun: dialed {} for {dst}", route.peer);
+                    let read_conn = conn.clone();
+                    let read_peer = route.peer;
+                    let read_tun = to_tun.clone();
+                    let read_routes = routes.clone();
+                    tokio::spawn(async move {
+                        let max = read_conn.max_datagram_size().unwrap_or(1200);
+                        let mut dropped_spoofed = 0u32;
+                        while let Ok(packet) = read_conn.read_datagram().await {
+                            let packet = packet.to_vec();
+                            if packet.len() > max {
+                                continue;
+                            }
+                            let Some(src) = source(&packet) else {
+                                continue;
+                            };
+                            let allowed = {
+                                let table = read_routes.read().await;
+                                table
+                                    .iter()
+                                    .any(|r| r.peer == read_peer && r.contains(src).is_some())
+                            };
+                            if !allowed {
+                                dropped_spoofed += 1;
+                                if dropped_spoofed == 1 {
+                                    eprintln!("iroh-tun: {read_peer} spoofed {src}; dropping");
+                                }
+                                continue;
+                            }
+                            if read_tun.send(packet).await.is_err() {
+                                break;
+                            }
+                        }
+                        eprintln!("iroh-tun: dialed peer {read_peer} disconnected (dropped {dropped_spoofed} unauthorized)");
+                    });
                     map.insert(route.peer, conn.clone());
                     conn
                 }
