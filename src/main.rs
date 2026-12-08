@@ -157,6 +157,8 @@ fn source(packet: &[u8]) -> Option<IpAddr> {
 ///
 /// Dropping silently is the classic way to make a tunnel look slow: every TCP
 /// flow stalls at its first full-size segment and no one learns why.
+/// Retained for the unit test; the send path now fragments all oversized IP packets.
+#[cfg(test)]
 fn icmp_frag_needed(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     if original.len() < 20 || original[0] >> 4 != 4 {
         return None;
@@ -184,6 +186,7 @@ fn icmp_frag_needed(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(test)]
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in data.chunks(2) {
