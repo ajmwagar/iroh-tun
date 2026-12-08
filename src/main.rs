@@ -5,9 +5,11 @@
 //! iroh supplies identity, NAT punch, relay fallback and migration; this crate
 //! supplies only the IP plane: a tun device, a route table, and validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -397,12 +399,16 @@ async fn main() -> Result<()> {
                 peers.lock().await.insert(peer, conn.clone());
                 let max = conn.max_datagram_size().unwrap_or(1200);
                 let mut dropped_spoofed = 0u32;
-                while let Ok(packet) = conn.read_datagram().await {
-                    let packet = packet.to_vec();
-                    if packet.len() > max {
-                        eprintln!("iroh-tun: {peer} sent {} > {max}", packet.len());
+                let mut reassembler = Reassembler::new();
+                while let Ok(datagram) = conn.read_datagram().await {
+                    let datagram = datagram.to_vec();
+                    if datagram.len() > max {
+                        eprintln!("iroh-tun: {peer} sent {} > {max}", datagram.len());
                         continue;
                     }
+                    let Some(packet) = reassembler.accept(&datagram, max, Instant::now()) else {
+                        continue;
+                    };
                     // A peer may only speak for the prefixes it was given. The
                     // guard is dropped before the next await so a refresh is
                     // never blocked by an idle connection.
@@ -639,11 +645,16 @@ async fn main() -> Result<()> {
                     tokio::spawn(async move {
                         let max = read_conn.max_datagram_size().unwrap_or(1200);
                         let mut dropped_spoofed = 0u32;
-                        while let Ok(packet) = read_conn.read_datagram().await {
-                            let packet = packet.to_vec();
-                            if packet.len() > max {
+                        let mut reassembler = Reassembler::new();
+                        while let Ok(datagram) = read_conn.read_datagram().await {
+                            let datagram = datagram.to_vec();
+                            if datagram.len() > max {
                                 continue;
                             }
+                            let Some(packet) = reassembler.accept(&datagram, max, Instant::now())
+                            else {
+                                continue;
+                            };
                             let Some(src) = source(&packet) else {
                                 continue;
                             };
@@ -672,16 +683,161 @@ async fn main() -> Result<()> {
             }
         };
         let max = conn.max_datagram_size().unwrap_or(1200);
-        if n > max {
-            if let Some(notice) = icmp_frag_needed(packet, max as u16) {
-                let _ = to_tun.try_send(notice);
-            }
-            continue;
-        }
-        if let Err(error) = conn.send_datagram(bytes::Bytes::copy_from_slice(packet)) {
+        if let Err(error) = send_ip_packet(&conn, packet, max) {
             eprintln!("iroh-tun: send {} bytes to {}: {error}", n, route.peer);
             peers.lock().await.remove(&route.peer);
         }
+    }
+}
+
+const FRAG_MAGIC: &[u8; 4] = b"ITF1";
+const FRAG_HEADER: usize = 16;
+const FRAG_VERSION: u8 = 1;
+const MAX_REASSEMBLY: usize = 64;
+const MAX_PARTIALS: usize = 32;
+const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Empirically safe datagram payload on the current iroh carrier. `max_datagram_size`
+/// can report a larger, asymmetric value than the receiver accepts, so fragmented
+/// packets never use a frame larger than this. 1280-byte IPv6 packets are two frames.
+const FRAGMENT_CARRIER: usize = 1000;
+static FRAG_ID: AtomicU32 = AtomicU32::new(1);
+
+/// One IP packet per datagram when it fits; otherwise a bounded application
+/// fragmentation/reassembly layer. The IPv6 link MTU stays at 1280 even when
+/// the QUIC datagram carrier is smaller than the packet.
+fn send_ip_packet(
+    conn: &iroh::endpoint::Connection,
+    packet: &[u8],
+    max: usize,
+) -> Result<(), String> {
+    let carrier = max.min(FRAGMENT_CARRIER);
+    if carrier <= FRAG_HEADER + 1 {
+        return Err(format!("datagram carrier too small: {carrier}"));
+    }
+    if packet.len() <= carrier {
+        return conn
+            .send_datagram(bytes::Bytes::copy_from_slice(packet))
+            .map_err(|error| error.to_string());
+    }
+    for frame in fragment_frames(packet, carrier)? {
+        conn.send_datagram(bytes::Bytes::from(frame))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn fragment_frames(packet: &[u8], max: usize) -> Result<Vec<Vec<u8>>, String> {
+    if packet.len() <= max {
+        return Ok(vec![packet.to_vec()]);
+    }
+    let chunk = max.saturating_sub(FRAG_HEADER);
+    if chunk == 0 {
+        return Err(format!("datagram carrier too small: {max}"));
+    }
+    let total = packet.len().div_ceil(chunk);
+    if total > u16::MAX as usize || packet.len() > u16::MAX as usize {
+        return Err(format!("packet too large to fragment: {}", packet.len()));
+    }
+    let id = FRAG_ID.fetch_add(1, Ordering::Relaxed);
+    let mut frames = Vec::with_capacity(total);
+    for (index, part) in packet.chunks(chunk).enumerate() {
+        let mut frame = Vec::with_capacity(FRAG_HEADER + part.len());
+        frame.extend_from_slice(FRAG_MAGIC);
+        frame.push(FRAG_VERSION);
+        frame.push(0);
+        frame.extend_from_slice(&(index as u16).to_be_bytes());
+        frame.extend_from_slice(&(total as u16).to_be_bytes());
+        frame.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(part);
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
+struct Partial {
+    total: u16,
+    length: u16,
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+    started: Instant,
+}
+
+struct Reassembler {
+    partials: HashMap<u32, Partial>,
+}
+
+impl Reassembler {
+    fn new() -> Self {
+        Self {
+            partials: HashMap::new(),
+        }
+    }
+
+    fn accept(&mut self, datagram: &[u8], max: usize, now: Instant) -> Option<Vec<u8>> {
+        if !datagram.starts_with(FRAG_MAGIC) {
+            return Some(datagram.to_vec());
+        }
+        if datagram.len() < FRAG_HEADER || datagram[4] != FRAG_VERSION {
+            return None;
+        }
+        let index = u16::from_be_bytes([datagram[6], datagram[7]]) as usize;
+        let total = u16::from_be_bytes([datagram[8], datagram[9]]);
+        let length = u16::from_be_bytes([datagram[10], datagram[11]]);
+        let id = u32::from_be_bytes([datagram[12], datagram[13], datagram[14], datagram[15]]);
+        let part = &datagram[FRAG_HEADER..];
+        if total == 0 || index >= total as usize || length as usize > u16::MAX as usize {
+            return None;
+        }
+        if length as usize > MAX_REASSEMBLY * max {
+            return None;
+        }
+        self.partials
+            .retain(|_, value| now.duration_since(value.started) <= REASSEMBLY_TIMEOUT);
+        if !self.partials.contains_key(&id) {
+            if self.partials.len() >= MAX_PARTIALS {
+                if let Some(oldest) = self
+                    .partials
+                    .iter()
+                    .min_by_key(|(_, value)| value.started)
+                    .map(|(key, _)| *key)
+                {
+                    self.partials.remove(&oldest);
+                }
+            }
+            self.partials.insert(
+                id,
+                Partial {
+                    total,
+                    length,
+                    parts: vec![None; total as usize],
+                    received: 0,
+                    started: now,
+                },
+            );
+        }
+        let partial = self.partials.get_mut(&id)?;
+        if partial.total != total || partial.length != length || part.len() > max {
+            self.partials.remove(&id);
+            return None;
+        }
+        if partial.parts[index].is_none() {
+            partial.parts[index] = Some(part.to_vec());
+            partial.received += 1;
+        }
+        if partial.received == partial.total as usize {
+            let mut packet = Vec::with_capacity(partial.length as usize);
+            for part in partial.parts.iter() {
+                packet.extend_from_slice(part.as_deref()?);
+            }
+            if packet.len() != partial.length as usize {
+                self.partials.remove(&id);
+                return None;
+            }
+            self.partials.remove(&id);
+            return Some(packet);
+        }
+        None
     }
 }
 
@@ -889,6 +1045,124 @@ mod tests {
         assert!(
             icmp_frag_needed(&[0x60; 100], 1200).is_none(),
             "v6 is not done yet"
+        );
+    }
+    #[test]
+    fn a_1280_byte_ipv6_packet_survives_a_1200_carrier() {
+        let mut packet = vec![0u8; 1280];
+        packet[0] = 0x60;
+        let frames = fragment_frames(&packet, 1200).expect("fragment");
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 1200));
+        let mut reassembler = Reassembler::new();
+        let now = Instant::now();
+        let mut out = None;
+        for frame in frames {
+            out = reassembler.accept(&frame, 1200, now);
+        }
+        assert_eq!(out.expect("complete packet").as_slice(), packet.as_slice());
+    }
+
+    #[test]
+    fn a_large_reported_carrier_still_uses_the_safe_fragment_size() {
+        let frames = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| frame.len() <= FRAGMENT_CARRIER));
+    }
+
+    #[test]
+    fn raw_packets_are_unchanged_and_fragments_are_bounded() {
+        let mut reassembler = Reassembler::new();
+        let now = Instant::now();
+        let raw = vec![0x60u8; 1000];
+        assert_eq!(reassembler.accept(&raw, 1200, now).unwrap(), raw);
+        assert!(fragment_frames(&vec![0u8; 3000], 16).is_err());
+        let frames = fragment_frames(&vec![0x60u8; 3000], 1200).unwrap();
+        let mut reassembler = Reassembler::new();
+        let mut out = None;
+        for frame in frames {
+            out = reassembler.accept(&frame, 1200, now);
+        }
+        assert_eq!(out.unwrap().len(), 3000);
+    }
+    #[test]
+    fn fragments_reassemble_out_of_order_and_ignore_duplicates() {
+        let mut packet = vec![0u8; 1280];
+        packet[0] = 0x60;
+        let frames = fragment_frames(&packet, FRAGMENT_CARRIER).unwrap();
+        assert_eq!(frames.len(), 2);
+        let mut reassembler = Reassembler::new();
+        let now = Instant::now();
+        // second fragment first, then a duplicate, then the first fragment
+        assert!(reassembler
+            .accept(&frames[1], FRAGMENT_CARRIER, now)
+            .is_none());
+        assert!(reassembler
+            .accept(&frames[1], FRAGMENT_CARRIER, now)
+            .is_none());
+        assert_eq!(
+            reassembler
+                .accept(&frames[0], FRAGMENT_CARRIER, now)
+                .unwrap(),
+            packet
+        );
+    }
+
+    #[test]
+    fn malformed_fragments_are_rejected() {
+        let now = Instant::now();
+        let mut reassembler = Reassembler::new();
+        assert!(reassembler.accept(b"ITF1", FRAGMENT_CARRIER, now).is_none());
+        let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
+        bad[4] = 2; // unsupported version
+        assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
+        let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
+        bad[8..10].copy_from_slice(&1u16.to_be_bytes()); // index 0 / total 1
+        assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
+        let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
+        bad[10..12].copy_from_slice(&u16::MAX.to_be_bytes()); // length over bound
+        assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
+    }
+
+    #[test]
+    fn incomplete_fragments_expire_and_the_table_is_bounded() {
+        let now = Instant::now();
+        let frames = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap();
+        let mut reassembler = Reassembler::new();
+        assert!(reassembler
+            .accept(&frames[0], FRAGMENT_CARRIER, now)
+            .is_none());
+        let old_id =
+            u32::from_be_bytes([frames[0][12], frames[0][13], frames[0][14], frames[0][15]]);
+        let mut fresh = frames[0].clone();
+        fresh[12..16].copy_from_slice(&(old_id.wrapping_add(1)).to_be_bytes());
+        assert!(reassembler
+            .accept(
+                &fresh,
+                FRAGMENT_CARRIER,
+                now + REASSEMBLY_TIMEOUT + Duration::from_secs(1)
+            )
+            .is_none());
+        assert!(!reassembler.partials.contains_key(&old_id));
+        assert_eq!(reassembler.partials.len(), 1);
+
+        for _ in 0..MAX_PARTIALS + 8 {
+            let mut frame = frames[0].clone();
+            let id = u32::from_be_bytes([frame[12], frame[13], frame[14], frame[15]]);
+            frame[12..16].copy_from_slice(&(id.wrapping_add(1)).to_be_bytes());
+            assert!(reassembler.accept(&frame, FRAGMENT_CARRIER, now).is_none());
+        }
+        assert!(reassembler.partials.len() <= MAX_PARTIALS);
+    }
+
+    #[test]
+    fn a_raw_packet_is_legacy_compatible() {
+        let now = Instant::now();
+        let mut reassembler = Reassembler::new();
+        let raw = vec![0x60u8; 1000];
+        assert_eq!(
+            reassembler.accept(&raw, FRAGMENT_CARRIER, now).unwrap(),
+            raw
         );
     }
 }
