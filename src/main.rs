@@ -693,11 +693,18 @@ async fn main() -> Result<()> {
     }
 }
 
-const FRAG_MAGIC: &[u8; 4] = b"ITF1";
+/// Non-IP first byte. A raw IPv4/IPv6 packet always starts with version 4 or 6,
+/// so a magic beginning with `0x00` cannot collide with a real packet. The old
+/// `b"ITF1"` prefix could be a valid IPv4 first byte sequence.
+const FRAG_MAGIC: &[u8; 4] = &[0x00, b'I', b'T', b'F'];
 const FRAG_HEADER: usize = 16;
 const FRAG_VERSION: u8 = 1;
 const MAX_REASSEMBLY: usize = 64;
 const MAX_PARTIALS: usize = 32;
+/// A full 65,535-byte IP packet needs at most 66 frames at the 1000-byte
+/// carrier, so a larger total is always malformed and must not allocate a
+/// huge per-packet fragment vector.
+const MAX_FRAGMENTS: u16 = 256;
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Empirically safe datagram payload on the current iroh carrier. `max_datagram_size`
 /// can report a larger, asymmetric value than the receiver accepts, so fragmented
@@ -738,7 +745,10 @@ fn fragment_frames(packet: &[u8], max: usize) -> Result<Vec<Vec<u8>>, String> {
         return Err(format!("datagram carrier too small: {max}"));
     }
     let total = packet.len().div_ceil(chunk);
-    if total > u16::MAX as usize || packet.len() > u16::MAX as usize {
+    if total > MAX_FRAGMENTS as usize
+        || total > u16::MAX as usize
+        || packet.len() > u16::MAX as usize
+    {
         return Err(format!("packet too large to fragment: {}", packet.len()));
     }
     let id = FRAG_ID.fetch_add(1, Ordering::Relaxed);
@@ -789,10 +799,14 @@ impl Reassembler {
         let length = u16::from_be_bytes([datagram[10], datagram[11]]);
         let id = u32::from_be_bytes([datagram[12], datagram[13], datagram[14], datagram[15]]);
         let part = &datagram[FRAG_HEADER..];
-        if total == 0 || index >= total as usize || length as usize > u16::MAX as usize {
+        if total == 0 || index >= total as usize || length == 0 {
             return None;
         }
         if length as usize > MAX_REASSEMBLY * max {
+            return None;
+        }
+        let chunk = max.saturating_sub(FRAG_HEADER);
+        if chunk == 0 || total as usize > (length as usize).div_ceil(chunk) {
             return None;
         }
         self.partials
@@ -1115,7 +1129,9 @@ mod tests {
     fn malformed_fragments_are_rejected() {
         let now = Instant::now();
         let mut reassembler = Reassembler::new();
-        assert!(reassembler.accept(b"ITF1", FRAGMENT_CARRIER, now).is_none());
+        assert!(reassembler
+            .accept(b"\0ITF", FRAGMENT_CARRIER, now)
+            .is_none());
         let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
         bad[4] = 2; // unsupported version
         assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
@@ -1124,6 +1140,9 @@ mod tests {
         assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
         let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
         bad[10..12].copy_from_slice(&u16::MAX.to_be_bytes()); // length over bound
+        assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
+        let mut bad = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
+        bad[8..10].copy_from_slice(&(MAX_FRAGMENTS + 1).to_be_bytes()); // total over bound
         assert!(reassembler.accept(&bad, FRAGMENT_CARRIER, now).is_none());
     }
 
@@ -1156,6 +1175,24 @@ mod tests {
             assert!(reassembler.accept(&frame, FRAGMENT_CARRIER, now).is_none());
         }
         assert!(reassembler.partials.len() <= MAX_PARTIALS);
+    }
+
+    #[test]
+    fn a_raw_ipv4_packet_with_the_old_magic_is_not_a_fragment() {
+        let now = Instant::now();
+        let mut reassembler = Reassembler::new();
+        // 0x49 is a valid IPv4 IHL=9 first byte; the rest used to look like ITF1.
+        let raw = b"ITF1\x00\x00\x01\x00\x00\x01\x00\x00\x00\x01".to_vec();
+        assert_eq!(reassembler.accept(&raw, 1200, now).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_fragment_count_inconsistent_with_length_is_rejected() {
+        let now = Instant::now();
+        let mut reassembler = Reassembler::new();
+        let mut frame = fragment_frames(&vec![0x60u8; 1280], FRAGMENT_CARRIER).unwrap()[0].clone();
+        frame[8..10].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(reassembler.accept(&frame, FRAGMENT_CARRIER, now).is_none());
     }
 
     #[test]
