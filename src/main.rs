@@ -379,6 +379,7 @@ async fn main() -> Result<()> {
         let (learned, addresses) = mycelium::routes_from_json(
             &String::from_utf8_lossy(&output.stdout),
             &args.service_kind,
+            status::now(),
         )?;
         eprintln!(
             "iroh-tun: {} routes from {} (kind {})",
@@ -580,7 +581,11 @@ async fn main() -> Result<()> {
                         }
                     })
                     .and_then(|output| {
-                        mycelium::routes_from_json(&String::from_utf8_lossy(&output.stdout), &kind)
+                        mycelium::routes_from_json(
+                            &String::from_utf8_lossy(&output.stdout),
+                            &kind,
+                            status::now(),
+                        )
                             .map_err(|error| error.to_string())
                     });
                 match outcome {
@@ -902,7 +907,7 @@ mod tests {
                   "attributes":{{"endpoint_id":"{peer}","overlay":"10.9.0.0/24"}}}}}}
             ]}}"#
         );
-        let (routes, hints) = mycelium::routes_from_json(&catalog, "iroh-tun").expect("catalog");
+        let (routes, hints) = mycelium::routes_from_json(&catalog, "iroh-tun", 1_000).expect("catalog");
         assert_eq!(
             routes.len(),
             1,

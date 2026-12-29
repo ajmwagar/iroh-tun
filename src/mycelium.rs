@@ -18,6 +18,14 @@ use crate::Route;
 /// One observation, as much of it as a tunnel needs.
 #[derive(Debug, Deserialize)]
 struct Observation {
+    /// Lease expiry from the catalog. The catalog projection does not drop
+    /// expired observations (the human CLI labels them `expired`), so the
+    /// consumer that installs routes must enforce the lease itself; without
+    /// this a dead peer's route is refreshed forever from retained topology.
+    /// Absent means the producer published no lease, and is kept for
+    /// compatibility rather than treated as already expired.
+    #[serde(default)]
+    expires_at: Option<u64>,
     value: Value,
 }
 
@@ -45,12 +53,19 @@ struct Catalog {
 /// them so a peer can be dialled without a lookup.
 pub type Learned = (Vec<Route>, Vec<(EndpointId, Vec<SocketAddr>)>);
 
-pub fn routes_from_json(document: &str, kind: &str) -> Result<Learned> {
+pub fn routes_from_json(document: &str, kind: &str, now: u64) -> Result<Learned> {
     let catalog: Catalog = serde_json::from_str(document).context("parse mycelium services")?;
     let mut routes = Vec::new();
     let mut hints = Vec::new();
     for observation in catalog.observations {
         if !kind_matches(&observation.value.kind, kind) {
+            continue;
+        }
+        // Half-open lease, matching `is_fresh_at` on the daemon side:
+        // `now == expires_at` is already withdrawn. Only the expiry edge is
+        // enforced here, not `observed_at <= now`, so a peer whose clock runs
+        // ahead of ours keeps routing instead of flapping.
+        if observation.expires_at.is_some_and(|expires_at| now >= expires_at) {
             continue;
         }
         let peer = observation
@@ -116,7 +131,7 @@ mod tests {
         let document = format!(
             r#"{{"schema_version":1,"observations":[{{"service_id":"service/neo/iroh-tun","value":{{"kind":"iroh-tun","endpoints":["iroh://{peer}"],"protocols":["quic"],"formats":[],"attributes":{{"node_id":"neo","endpoint_id":"{peer}","overlay":"10.42.0.0/24,192.168.10.0/24","tun":"utun220","mtu":"1280","routes":"1"}}}}}}]}}"#
         );
-        let (routes, hints) = routes_from_json(&document, "iroh-tun").unwrap();
+        let (routes, hints) = routes_from_json(&document, "iroh-tun", 1_000).unwrap();
         assert_eq!(routes.len(), 2);
         assert!(routes.iter().all(|route| route.peer == peer));
         let v4 = routes
@@ -136,8 +151,50 @@ mod tests {
         let document = format!(
             r#"{{"observations":[{{"value":{{"kind":"iroh-tun","endpoints":["iroh://{peer}"],"attributes":{{"endpoint_id":"{peer}","tun":"utun220"}}}}}}]}}"#
         );
-        let (routes, hints) = routes_from_json(&document, "iroh-tun").unwrap();
+        let (routes, hints) = routes_from_json(&document, "iroh-tun", 1_000).unwrap();
         assert!(routes.is_empty());
         assert!(hints.is_empty());
+    }
+
+    /// The withdrawal contract: the catalog keeps projecting a dead peer's
+    /// observation after its 60 s lease lapses (retained topology is never
+    /// pruned), so this consumer is where the route must disappear. Before
+    /// this check a killed authority's route survived every 15 s refresh.
+    #[test]
+    fn an_expired_lease_yields_no_route_or_hint() {
+        let peer = iroh::SecretKey::generate().public();
+        let document = format!(
+            r#"{{"observations":[{{"observed_at":940,"expires_at":1000,"value":{{"kind":"iroh-tun","endpoints":["iroh://{peer}"],"attributes":{{"endpoint_id":"{peer}","overlay":"fd7a:115c:a1f0::7/128","addresses":"192.0.2.10:4400"}}}}}}]}}"#
+        );
+        // One second inside the lease the peer still routes.
+        let (routes, hints) = routes_from_json(&document, "iroh-tun", 999).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(hints.len(), 1);
+        // At expiry (half-open) and long after, route and hint are gone, so
+        // the refresh reconcile deletes the kernel route.
+        for now in [1_000, 1_600] {
+            let (routes, hints) = routes_from_json(&document, "iroh-tun", now).unwrap();
+            assert!(routes.is_empty(), "expired at {now}");
+            assert!(hints.is_empty(), "expired hint at {now}");
+        }
+    }
+
+    /// A producer that publishes no lease field is not silently expired, and
+    /// a peer clock ahead of ours does not flap a live route: only the
+    /// expiry edge is enforced.
+    #[test]
+    fn a_missing_lease_or_future_observation_still_routes() {
+        let peer = iroh::SecretKey::generate().public();
+        for document in [
+            format!(
+                r#"{{"observations":[{{"value":{{"kind":"iroh-tun","attributes":{{"endpoint_id":"{peer}","overlay":"fd7a:115c:a1f0::7/128"}}}}}}]}}"#
+            ),
+            format!(
+                r#"{{"observations":[{{"observed_at":2000,"expires_at":2060,"value":{{"kind":"iroh-tun","attributes":{{"endpoint_id":"{peer}","overlay":"fd7a:115c:a1f0::7/128"}}}}}}]}}"#
+            ),
+        ] {
+            let (routes, _) = routes_from_json(&document, "iroh-tun", 1_000).unwrap();
+            assert_eq!(routes.len(), 1);
+        }
     }
 }
