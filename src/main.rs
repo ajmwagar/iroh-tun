@@ -151,11 +151,29 @@ fn source(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
-/// An IPv4 "fragmentation needed" message quoting the oversized packet.
+/// A "too big for the datagram" notice quoting the oversized packet:
+/// IPv4 fragmentation-needed (type 3, code 4) or IPv6 packet-too-big
+/// (type 2, code 0), with the datagram bound as the MTU.
 ///
 /// Dropping silently is the classic way to make a tunnel look slow: every TCP
-/// flow stalls at its first full-size segment and no one learns why.
+/// flow stalls at its first full-size segment and no one learns why. That
+/// was qualification8 exactly — the tun MTU is 1280, the QUIC datagram
+/// bound is ~1200, and this notice used to exist for IPv4 only, so IPv6
+/// PMTU-blackholed. The daemon's route clamp (mtu 1000 / advmss 800) is
+/// the primary fix; this is the defense in depth for everything the clamp
+/// cannot reach: UDP and other non-TCP senders, a connection opened in
+/// the seconds before a route was clamped, a path whose datagram bound
+/// drops below the clamp, and external-mode installs whose wrapper did
+/// not clamp.
 fn icmp_frag_needed(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
+    match original.first()? >> 4 {
+        4 => icmpv4_frag_needed(original, mtu),
+        6 => icmpv6_packet_too_big(original, mtu),
+        _ => None,
+    }
+}
+
+fn icmpv4_frag_needed(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     if original.len() < 20 || original[0] >> 4 != 4 {
         return None;
     }
@@ -182,11 +200,85 @@ fn icmp_frag_needed(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// ICMPv6 packet-too-big (RFC 4443 §3.2): type 2, code 0, a 32-bit MTU,
+/// and as much of the invoking packet as fits without the notice itself
+/// exceeding the 1280-byte IPv6 minimum MTU.
+///
+/// The reply is addressed from the invoking packet's destination to its
+/// source, like the IPv4 notice. No ICMP error is generated for a packet
+/// that must not be answered with one (RFC 4443 §2.4): an unspecified
+/// source, a multicast destination, or an ICMPv6 error message itself —
+/// answering those is how error storms and loops start, and none of them
+/// is a flow that can learn a smaller MTU from us.
+fn icmpv6_packet_too_big(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
+    if original.len() < 40 || original[0] >> 4 != 6 {
+        return None;
+    }
+    let source = &original[8..24];
+    let destination = &original[24..40];
+    if source.iter().all(|byte| *byte == 0) {
+        return None; // unspecified source: nobody to tell
+    }
+    if destination[0] == 0xff {
+        return None; // multicast destination: never answer with an error
+    }
+    // Next header 58 is ICMPv6; types 0..=127 are errors. Extension
+    // headers would hide the type, and an oversized error message behind
+    // extension headers is vanishingly unlikely next to the cost of
+    // parsing the chain here — the direct case is the loop that matters.
+    if original[6] == 58 && original.len() > 40 && original[40] < 128 {
+        return None;
+    }
+    // 40 header + 8 ICMPv6 + quote <= 1280, the IPv6 minimum MTU, so the
+    // notice itself always fits the tun it is injected into.
+    let quote = original.len().min(1280 - 40 - 8);
+    let mut out = vec![0u8; 40 + 8 + quote];
+    out[0] = 0x60; // version 6, traffic class and flow label zero
+    let payload = (8 + quote) as u16;
+    out[4..6].copy_from_slice(&payload.to_be_bytes());
+    out[6] = 58; // next header: ICMPv6
+    out[7] = 64; // hop limit
+    out[8..24].copy_from_slice(destination); // reply from the packet's destination
+    out[24..40].copy_from_slice(source); // ...to its source
+    out[40] = 2; // packet too big
+    out[41] = 0; // code
+    out[44..48].copy_from_slice(&u32::from(mtu).to_be_bytes());
+    out[48..48 + quote].copy_from_slice(&original[..quote]);
+    // ICMPv6 has no header checksum to lean on; its checksum covers a
+    // pseudo-header (source, destination, payload length, next header)
+    // plus the message. A wrong one is discarded without a trace, which
+    // is indistinguishable from the original packet simply vanishing.
+    let mut pseudo = Vec::with_capacity(40);
+    pseudo.extend_from_slice(&out[8..24]);
+    pseudo.extend_from_slice(&out[24..40]);
+    pseudo.extend_from_slice(&u32::from(payload).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    let sum = checksum_parts(&[&pseudo, &out[40..]]);
+    out[42..44].copy_from_slice(&sum.to_be_bytes());
+    Some(out)
+}
+
 fn checksum(data: &[u8]) -> u16 {
+    checksum_parts(&[data])
+}
+
+/// Internet checksum over concatenated parts, so a pseudo-header and its
+/// message can be summed without copying either. An odd trailing byte of
+/// one part pairs with the first byte of the next, exactly as it would in
+/// the concatenated bytes.
+fn checksum_parts(parts: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
-    for chunk in data.chunks(2) {
-        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
-        sum += u32::from(word);
+    let mut pending: Option<u8> = None;
+    for part in parts {
+        for &byte in *part {
+            match pending.take() {
+                Some(high) => sum += u32::from(u16::from_be_bytes([high, byte])),
+                None => pending = Some(byte),
+            }
+        }
+    }
+    if let Some(high) = pending {
+        sum += u32::from(u16::from_be_bytes([high, 0]));
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -886,9 +978,110 @@ mod tests {
             "and the IPv4 header checksum must be right, or the kernel drops it"
         );
 
+        let mut truncated_v6 = vec![0u8; 39];
+        truncated_v6[0] = 0x60;
         assert!(
-            icmp_frag_needed(&[0x60; 100], 1200).is_none(),
-            "v6 is not done yet"
+            icmp_frag_needed(&truncated_v6, 1200).is_none(),
+            "a v6 packet shorter than its header is not a packet"
+        );
+    }
+
+    fn v6_packet(source: &str, destination: &str, len: usize) -> Vec<u8> {
+        let mut packet = vec![0u8; len];
+        packet[0] = 0x60;
+        packet[6] = 6; // TCP
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source.parse::<Ipv6Addr>().expect("src").octets());
+        packet[24..40].copy_from_slice(&destination.parse::<Ipv6Addr>().expect("dst").octets());
+        packet
+    }
+
+    #[test]
+    fn an_oversized_v6_packet_produces_a_packet_too_big() {
+        let v6 = v6_packet("fd7a:115c:a1f0::1", "fd7a:115c:a1f0::2", 1280);
+        let notice = icmp_frag_needed(&v6, 1200).expect("a v6 packet yields a notice");
+        assert_eq!(notice[0] >> 4, 6);
+        assert_eq!(notice[6], 58, "next header is ICMPv6");
+        assert_eq!(
+            u16::from_be_bytes([notice[4], notice[5]]) as usize,
+            notice.len() - 40,
+            "payload length covers the ICMPv6 message"
+        );
+        assert_eq!(
+            &notice[8..24],
+            &v6[24..40],
+            "the notice comes from the packet's destination"
+        );
+        assert_eq!(&notice[24..40], &v6[8..24], "...and goes to its source");
+        assert_eq!(notice[40], 2, "packet too big");
+        assert_eq!(notice[41], 0, "code zero");
+        assert_eq!(
+            u32::from_be_bytes([notice[44], notice[45], notice[46], notice[47]]),
+            1200,
+            "the MTU field is 32 bits and carries the datagram bound"
+        );
+        assert_eq!(
+            notice.len(),
+            1280,
+            "the notice itself fits the IPv6 minimum MTU"
+        );
+        assert_eq!(
+            &notice[48..],
+            &v6[..1232],
+            "the notice quotes as much of the original as fits"
+        );
+        // Verify the checksum the way the receiving kernel does: pseudo-
+        // header plus message, checksum field included, sums to zero.
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&notice[8..24]);
+        pseudo.extend_from_slice(&notice[24..40]);
+        pseudo.extend_from_slice(
+            &u32::from(u16::from_be_bytes([notice[4], notice[5]])).to_be_bytes(),
+        );
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        assert_eq!(
+            checksum_parts(&[&pseudo, &notice[40..]]),
+            0,
+            "a correct ICMPv6 checksum sums to zero with its field included"
+        );
+    }
+
+    #[test]
+    fn a_short_v6_packet_is_quoted_whole() {
+        let v6 = v6_packet("fd7a:115c:a1f0::1", "fd7a:115c:a1f0::2", 200);
+        let notice = icmp_frag_needed(&v6, 120).expect("a v6 packet yields a notice");
+        assert_eq!(
+            &notice[48..],
+            &v6[..],
+            "nothing to truncate, nothing truncated"
+        );
+    }
+
+    #[test]
+    fn packets_that_must_not_be_answered_get_no_notice() {
+        let unspecified = v6_packet("::", "fd7a:115c:a1f0::2", 1280);
+        assert!(
+            icmp_frag_needed(&unspecified, 1200).is_none(),
+            "an unspecified source has nobody to tell"
+        );
+        let multicast = v6_packet("fd7a:115c:a1f0::1", "ff02::1", 1280);
+        assert!(
+            icmp_frag_needed(&multicast, 1200).is_none(),
+            "a multicast destination is never answered with an error"
+        );
+        let mut icmp_error = v6_packet("fd7a:115c:a1f0::1", "fd7a:115c:a1f0::2", 1280);
+        icmp_error[6] = 58; // ICMPv6
+        icmp_error[40] = 2; // itself a packet-too-big
+        assert!(
+            icmp_frag_needed(&icmp_error, 1200).is_none(),
+            "an ICMPv6 error is never answered with another error"
+        );
+        let mut echo = v6_packet("fd7a:115c:a1f0::1", "fd7a:115c:a1f0::2", 1280);
+        echo[6] = 58;
+        echo[40] = 128; // echo request is informational, not an error
+        assert!(
+            icmp_frag_needed(&echo, 1200).is_some(),
+            "an oversized echo request may still be told"
         );
     }
 }
